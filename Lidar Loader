@@ -18,7 +18,7 @@ local CONFIG = {
     LINE_COLOR = Color3.new(1, 1, 1),
     LINE_THICKNESS = 1,
     MANUAL_PROJECTION = true,
-    AUTO_FIX = true,
+    AUTO_FIX = false,
     SHIFT = Vector2.new(0, 0),
     SCALE = Vector2.new(1, 1),
     RELINK = 0.5,
@@ -354,8 +354,8 @@ local function scanTick()
                 point.linked = now
                 linkAxes(key)
             end
-            if hit.Distance > 90 and col > 0 then link(key, grid[row][col - 1]) end
-            if hit.Distance > 90 and grid[row - 1] then link(key, grid[row - 1][col]) end
+            if hit.Distance > 35 and col > 0 then link(key, grid[row][col - 1]) end
+            if hit.Distance > 35 and grid[row - 1] then link(key, grid[row - 1][col]) end
         end
         grid[row][col] = key
     end
@@ -523,10 +523,11 @@ end
 
 local panel = Instance.new("CanvasGroup")
 panel.AnchorPoint = Vector2.new(0.5, 0.5)
-panel.Position = UDim2.new(0, 240, 0.5, 0)
-panel.Size = UDim2.fromOffset(240, 128)
+panel.Position = UDim2.fromScale(0.5, 0.5)
+panel.Size = UDim2.fromOffset(340, 200)
 panel.BackgroundColor3 = Color3.fromRGB(22, 22, 28)
 panel.BorderSizePixel = 0
+panel.BackgroundTransparency = 0.5
 panel.Active = true
 panel.Parent = gui
 round(panel, 14)
@@ -547,8 +548,15 @@ title.Active = true
 title.Parent = panel
 
 local hideBtn = button(panel, "—", UDim2.new(1, -44, 0, 8), UDim2.fromOffset(34, 32), Color3.fromRGB(45, 45, 55))
-local giveBtn = button(panel, "Lidar Loader Vers 1", UDim2.fromOffset(12, 54), UDim2.new(1, -24, 0, 60), Color3.fromRGB(45, 120, 200))
-giveBtn.TextSize = 16
+local giveBtn = button(panel, "Lidar Loader Vers 1", UDim2.fromOffset(12, 50), UDim2.new(1, -24, 1, -62), Color3.fromRGB(45, 120, 200))
+giveBtn.TextSize = 22
+giveBtn.BackgroundTransparency = 0.35
+
+local stroke = Instance.new("UIStroke")
+stroke.Color = Color3.new(0, 0, 0)
+stroke.Thickness = 3
+stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+stroke.Parent = giveBtn
 
 local mini = button(gui, "L", panel.Position, UDim2.fromOffset(42, 42), Color3.fromRGB(22, 22, 28))
 mini.AnchorPoint = Vector2.new(0.5, 0.5)
