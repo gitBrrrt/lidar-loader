@@ -1,0 +1,617 @@
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+
+local player = Players.LocalPlayer
+local camera = workspace.CurrentCamera
+
+local CONFIG = {
+    CELL_SIZE = 1.3,             -- меньше = больше мелких деталей
+    STEP = math.rad(1.4),        -- меньше = плотнее лучи
+    BUDGET = 300,                -- лучей за кадр (лагает - поставь 200)
+    MAX_EDGE_DIST = 10,
+    DIAGONALS = true,
+    STALE_TIME = 20,             -- сколько секунд держать линии
+    MAX_POINTS = 5000,           -- защита от лагов
+    CLEANUP_INTERVAL = 0.5,
+    LINE_COLOR = Color3.new(1, 1, 1),
+    LINE_THICKNESS = 1,
+    MANUAL_PROJECTION = true,
+    AUTO_FIX = true,
+    SHIFT = Vector2.new(0, 0),
+    SCALE = Vector2.new(1, 1),
+    RELINK = 0.5,
+    CHECKS = 450,
+    EDGES = true,
+    EDGE_STEPS = 3,
+    EDGE_RAYS = 200,
+    EDGE_CELL = 0.3,
+    SURFACE = 0.35,
+}
+
+local env = getgenv and getgenv() or _G
+if env.LidarDrawStop then env.LidarDrawStop() end
+
+local points, adj, grid, cells, hitGrid = {}, {}, {}, {}, {}
+local scanIndex, lastClean, pointCount = 0, 0, 0
+local checks, spare = 0, 0
+local scanConn
+
+local params = RaycastParams.new()
+params.FilterType = Enum.RaycastFilterType.Exclude
+params.RespectCanCollide = false -- видим и детали без коллизии
+
+local ignore, ignoreReset = {}, 0
+
+-- пропускает невидимые стены
+local function cast(origin, direction)
+    for _ = 1, 4 do
+        local hit = workspace:Raycast(origin, direction, params)
+        if not hit then return nil end
+        local part = hit.Instance
+        if part:IsA("Terrain") or part.Transparency < 0.95 then return hit end
+        table.insert(ignore, part)
+        params:AddToFilter(part)
+    end
+    return nil
+end
+
+local function surfaceAt(pos, n)
+    return cast(pos + n * CONFIG.SURFACE, -n * CONFIG.SURFACE * 2)
+end
+
+local function cellId(x, y, z)
+    return ((x + 32768) * 65536 + y + 32768) * 65536 + z + 32768
+end
+
+local function faceOf(n)
+    local ax, ay, az = math.abs(n.X), math.abs(n.Y), math.abs(n.Z)
+    if ax >= ay and ax >= az then return n.X > 0 and 1 or 2 end
+    if ay >= az then return n.Y > 0 and 3 or 4 end
+    return n.Z > 0 and 5 or 6
+end
+
+local function addPoint(key, point)
+    points[key] = point
+    adj[key] = {}
+    pointCount += 1
+end
+
+local function touchPoint(pos, normal)
+    local c = CONFIG.CELL_SIZE
+    local x = math.floor(pos.X / c + 0.5)
+    local y = math.floor(pos.Y / c + 0.5)
+    local z = math.floor(pos.Z / c + 0.5)
+    local face = faceOf(normal)
+    local key = x .. "_" .. y .. "_" .. z .. "_" .. face
+    if not points[key] then
+        local center = Vector3.new(x, y, z) * c
+        local snapped = center - normal * (center - pos):Dot(normal)
+        local under = surfaceAt(snapped, normal)
+        if (snapped - pos).Magnitude > c or not (under and under.Normal:Dot(normal) > 0.9) then
+            snapped = pos
+        end
+        local cell = cellId(x, y, z)
+        addPoint(key, { pos = snapped, normal = normal, x = x, y = y, z = z, cell = cell, face = face })
+        cells[cell] = cells[cell] or {}
+        cells[cell][face] = key
+    end
+    points[key].t = os.clock()
+    return key
+end
+
+local function bend(p, q)
+    local n1, n2 = p.normal, q.normal
+    local k = n1:Dot(n2)
+    if k >= 0.7 or k < -0.9 then return nil end
+    local m = (p.pos + q.pos) / 2
+    local r1, r2 = n1:Dot(p.pos - m), n2:Dot(q.pos - m)
+    local det = 1 - k * k
+    local c = m + n1 * ((r1 - k * r2) / det) + n2 * ((r2 - k * r1) / det)
+    if (c - m).Magnitude > (q.pos - p.pos).Magnitude then return nil end
+    return c
+end
+
+local function halfOk(from, corner, n)
+    if (corner - from).Magnitude < 0.3 then return true end
+    checks -= 1
+    local hit = surfaceAt(from:Lerp(corner, 0.6), n)
+    return hit ~= nil and hit.Normal:Dot(n) > 0.9
+end
+
+local function fits(a, b)
+    local p, q = points[a], points[b]
+    local c = bend(p, q)
+    if c then
+        return halfOk(p.pos, c, p.normal) and halfOk(q.pos, c, q.normal), c
+    end
+    local delta = q.pos - p.pos
+    if p.normal:Dot(q.normal) < 0.7 then
+        if a:sub(1, 1) ~= "e" or b:sub(1, 1) ~= "e" then return false end
+    elseif delta.Magnitude < CONFIG.CELL_SIZE * 1.5 and math.abs(delta:Dot(p.normal)) < 0.3 then
+        return true
+    end
+    checks -= 1
+    local mid = p.pos + delta / 2
+    return (surfaceAt(mid, p.normal) or surfaceAt(mid, q.normal)) ~= nil
+end
+
+local pool = {}
+
+local function link(a, b)
+    if not (a and b and a ~= b and points[a] and points[b]) then return end
+    if adj[a][b] ~= nil then return end
+    if b < a then a, b = b, a end
+    local from, to = points[a].pos, points[b].pos
+    local far = (from - camera.CFrame.Position).Magnitude * CONFIG.STEP * 2.5
+    if (from - to).Magnitude > math.max(CONFIG.MAX_EDGE_DIST, far) then return end
+    if checks <= 0 then return end
+    local ok, corner = fits(a, b)
+    local object = false
+    if ok then object = corner and { corner = corner } or true end
+    adj[a][b] = object
+    adj[b][a] = object
+end
+
+local function removePoint(key)
+    for n in pairs(adj[key]) do
+        if adj[n] then adj[n][key] = nil end
+    end
+    local point = points[key]
+    local list = point.cell and cells[point.cell]
+    if list then
+        list[point.face] = nil
+        if not next(list) then cells[point.cell] = nil end
+    end
+    adj[key], points[key] = nil, nil
+    pointCount -= 1
+end
+
+local function cleanup()
+    local now = os.clock()
+    local limit = pointCount > CONFIG.MAX_POINTS and 2 or CONFIG.STALE_TIME
+    for key, data in pairs(points) do
+        if now - data.t > limit then removePoint(key) end
+    end
+end
+
+local DIRECTIONS = {
+    { 1, 0, 0 }, { -1, 0, 0 }, { 0, 1, 0 }, { 0, -1, 0 }, { 0, 0, 1 }, { 0, 0, -1 },
+}
+local DIAGONALS = {}
+for _, a in ipairs({ -1, 1 }) do
+    for _, b in ipairs({ -1, 1 }) do
+        table.insert(DIAGONALS, { a, b, 0 })
+        table.insert(DIAGONALS, { a, 0, b })
+        table.insert(DIAGONALS, { 0, a, b })
+    end
+end
+
+local function cellAt(x, y, z)
+    return cells[cellId(x, y, z)]
+end
+
+local function stitch(key)
+    local p = points[key]
+    for dx = -1, 1 do
+        for dy = -1, 1 do
+            for dz = -1, 1 do
+                local list = cellAt(p.x + dx, p.y + dy, p.z + dz)
+                if list then
+                    for _, other in pairs(list) do
+                        local q = points[other]
+                        if q and q.normal:Dot(p.normal) < 0.7 then link(key, other) end
+                    end
+                end
+            end
+        end
+    end
+end
+
+local function linkAxes(key)
+    local p = points[key]
+    for _, d in ipairs(DIRECTIONS) do
+        for step = 1, 2 do
+            local list = cellAt(p.x + d[1] * step, p.y + d[2] * step, p.z + d[3] * step)
+            if list then
+                for _, other in pairs(list) do
+                    local q = points[other]
+                    if q then
+                        local delta = q.pos - p.pos
+                        if delta.Magnitude < 3 or math.abs(delta:Dot(p.normal)) < 0.8 then
+                            link(key, other)
+                        end
+                    end
+                end
+                break
+            end
+        end
+    end
+    stitch(key)
+    if not CONFIG.DIAGONALS then return end
+    for _, d in ipairs(DIAGONALS) do
+        local list = cellAt(p.x + d[1], p.y + d[2], p.z + d[3])
+        if list then
+            for _, other in pairs(list) do
+                local q = points[other]
+                if q and math.abs((q.pos - p.pos):Dot(p.normal)) < 0.6 then
+                    link(key, other)
+                end
+            end
+        end
+    end
+end
+
+local function samePlane(a, b)
+    return a and b and a.Normal:Dot(b.Normal) > 0.9
+        and math.abs((b.Position - a.Position):Dot(a.Normal)) < 0.15 + a.Distance * 0.002
+end
+
+local function edgePoint(hit)
+    local pos, c = hit.Position, CONFIG.EDGE_CELL
+    local key = "e" .. math.floor(pos.X / c + 0.5) .. "_"
+        .. math.floor(pos.Y / c + 0.5) .. "_" .. math.floor(pos.Z / c + 0.5)
+    if not points[key] then
+        addPoint(key, { pos = pos, normal = hit.Normal })
+    end
+    points[key].t = os.clock()
+    return key
+end
+
+local function findEdge(a, b, origin)
+    if not a.hit or (b.hit and b.hit.Distance < a.hit.Distance) then a, b = b, a end
+    local best, low, high = a.hit, a.dir, b.dir
+    for _ = 1, CONFIG.EDGE_STEPS do
+        local mid = (low + high).Unit
+        local hit = cast(origin, mid * 5000)
+        spare -= 1
+        if samePlane(best, hit) then
+            best, low = hit, mid
+        else
+            high = mid
+        end
+    end
+    return edgePoint(best)
+end
+
+local function detail(row, col, hit, dir, origin)
+    hitGrid[row] = hitGrid[row] or {}
+    local here = { hit = hit, dir = dir }
+    hitGrid[row][col] = here
+    local above = hitGrid[row - 1]
+    local left, up = hitGrid[row][col - 1], above and above[col]
+    for i = 1, 2 do
+        local other
+        if i == 1 then other = left else other = up end
+        if other and spare > 0 and (hit or other.hit) and not samePlane(hit, other.hit)
+            and dir:Dot(other.dir) > math.cos(CONFIG.STEP * 1.5) then
+            local key = findEdge(here, other, origin)
+            here.edge = key
+            local near = { left, above and above[col - 1], up, above and above[col + 1] }
+            for k = 1, 4 do
+                local n = near[k]
+                if n and n.edge and points[n.edge] and n.edge ~= key then
+                    local limit = math.max(0.8, (points[key].pos - origin).Magnitude * CONFIG.STEP * 2.5)
+                    if (points[n.edge].pos - points[key].pos).Magnitude < limit then
+                        link(key, n.edge)
+                    end
+                end
+            end
+        end
+    end
+end
+
+local function scanTick()
+    camera = workspace.CurrentCamera
+    if os.clock() - ignoreReset > 10 then
+        ignoreReset = os.clock()
+        table.clear(ignore)
+    end
+    local filter = table.clone(ignore)
+    if player.Character then table.insert(filter, player.Character) end
+    params.FilterDescendantsInstances = filter
+
+    local origin = camera.CFrame.Position
+    local rx, ry = camera.CFrame:ToOrientation()
+    local s = CONFIG.STEP
+    rx = math.floor(rx / s + 0.5) * s
+    ry = math.floor(ry / s + 0.5) * s
+    local vp = camera.ViewportSize
+    local halfV = math.rad(camera.FieldOfView) / 2
+    local halfH = math.atan(math.tan(halfV) * vp.X / vp.Y)
+    local rows = math.ceil(2 * halfV / s)
+    local cols = math.ceil(2 * halfH / s)
+    if grid.rows ~= rows or grid.cols ~= cols then
+        table.clear(grid)
+        table.clear(hitGrid)
+        grid.rows, grid.cols = rows, cols
+    end
+    checks, spare = CONFIG.CHECKS, CONFIG.EDGE_RAYS
+    for _ = 1, CONFIG.BUDGET do
+        scanIndex = scanIndex % (rows * cols)
+        local row, col = math.floor(scanIndex / cols), scanIndex % cols
+        scanIndex += 1
+
+        local dir = CFrame.fromOrientation(rx + (row - rows // 2) * s, ry + (col - cols // 2) * s, 0).LookVector
+        local hit = cast(origin, dir * 5000)
+        if CONFIG.EDGES then detail(row, col, hit, dir, origin) end
+        local key = hit and touchPoint(hit.Position, hit.Normal) or nil
+
+        grid[row] = grid[row] or {}
+        if key then
+            local point, now = points[key], os.clock()
+            if checks > 0 and now - (point.linked or 0) > CONFIG.RELINK then
+                point.linked = now
+                linkAxes(key)
+            end
+            if hit.Distance > 90 and col > 0 then link(key, grid[row][col - 1]) end
+            if hit.Distance > 90 and grid[row - 1] then link(key, grid[row - 1][col]) end
+        end
+        grid[row][col] = key
+    end
+
+    if os.clock() - lastClean >= CONFIG.CLEANUP_INTERVAL then
+        lastClean = os.clock()
+        cleanup()
+    end
+end
+
+local autoOffset = Vector2.zero
+
+local function measureOffset()
+    local inset = game:GetService("GuiService"):GetGuiInset()
+    local dy = CONFIG.MANUAL_PROJECTION and 0 or -inset.Y
+    autoOffset = Vector2.new(0, dy)
+    local left = 0
+    pcall(function()
+        local function probe(mode)
+            local gui = Instance.new("ScreenGui")
+            gui.ScreenInsets = mode
+            local frame = Instance.new("Frame")
+            frame.Size, frame.BackgroundTransparency = UDim2.fromScale(1, 1), 1
+            frame.Parent = gui
+            gui.Parent = player:WaitForChild("PlayerGui")
+            return gui, frame
+        end
+        local g1, full = probe(Enum.ScreenInsets.None)
+        local g2, safe = probe(Enum.ScreenInsets.DeviceSafeInsets)
+        task.wait(0.2)
+        left = safe.AbsolutePosition.X - full.AbsolutePosition.X
+        g1:Destroy()
+        g2:Destroy()
+    end)
+    autoOffset = Vector2.new(left, dy)
+end
+
+if CONFIG.AUTO_FIX then
+    task.spawn(measureOffset)
+end
+
+local function render()
+    local used = 0
+    local cam = workspace.CurrentCamera
+    local offset = autoOffset + CONFIG.SHIFT
+    local cache = {}
+    local cf, vp = cam.CFrame, cam.ViewportSize
+    local tanV = math.tan(math.rad(cam.FieldOfView) / 2)
+    local aspect = vp.X / vp.Y
+    local function project(pos)
+        local p = cache[pos]
+        if p then return p end
+        if CONFIG.MANUAL_PROJECTION then
+            local v = cf:PointToObjectSpace(pos)
+            local z = -v.Z
+            if z <= 0.1 then
+                p = Vector3.new(0, 0, -1)
+            else
+                p = Vector3.new(
+                    (v.X / (z * tanV * aspect) * 0.5 + 0.5) * vp.X,
+                    (0.5 - v.Y / (z * tanV) * 0.5) * vp.Y,
+                    z)
+            end
+        else
+            p = cam:WorldToViewportPoint(pos)
+        end
+        cache[pos] = p
+        return p
+    end
+    local function onScreen(p)
+        return p.X > -50 and p.X < vp.X + 50 and p.Y > -50 and p.Y < vp.Y + 50
+    end
+    local function segment(from, to)
+        local a, b = project(from), project(to)
+        if a.Z > 0 and b.Z > 0 and (onScreen(a) or onScreen(b)) then
+            used += 1
+            local line = pool[used]
+            if not line then
+                line = Drawing.new("Line")
+                line.Color = CONFIG.LINE_COLOR
+                line.Thickness = CONFIG.LINE_THICKNESS
+                pool[used] = line
+            end
+            line.From = Vector2.new(a.X * CONFIG.SCALE.X, a.Y * CONFIG.SCALE.Y) + offset
+            line.To = Vector2.new(b.X * CONFIG.SCALE.X, b.Y * CONFIG.SCALE.Y) + offset
+            line.Visible = true
+        end
+    end
+    for key in pairs(points) do
+        for n, object in pairs(adj[key]) do
+            if object and key < n and points[n] then
+                if object == true then
+                    segment(points[key].pos, points[n].pos)
+                else
+                    segment(points[key].pos, object.corner)
+                    segment(object.corner, points[n].pos)
+                end
+            end
+        end
+    end
+    for i = used + 1, #pool do pool[i].Visible = false end
+end
+
+local function clear()
+    for _, line in ipairs(pool) do line.Visible = false end
+    for key in pairs(points) do removePoint(key) end
+    table.clear(grid)
+    table.clear(hitGrid)
+    table.clear(cells)
+end
+
+local function start()
+    if scanConn then return end
+    scanConn = RunService.Heartbeat:Connect(scanTick)
+    RunService:BindToRenderStep("LidarDrawRender", Enum.RenderPriority.Camera.Value + 1, render)
+end
+
+local function stop()
+    if scanConn then scanConn:Disconnect() scanConn = nil end
+    RunService:UnbindFromRenderStep("LidarDrawRender")
+    clear()
+end
+
+---------------- GUI ----------------
+local gui = Instance.new("ScreenGui")
+gui.Name = "LidarGui"
+gui.ResetOnSpawn = false
+gui.DisplayOrder = 50
+gui.Parent = gethui and gethui() or player:WaitForChild("PlayerGui")
+
+local function round(obj, r)
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, r)
+    c.Parent = obj
+end
+
+local function tween(obj, props, time, style)
+    local t = TweenService:Create(obj, TweenInfo.new(time or 0.3, style or Enum.EasingStyle.Quint, Enum.EasingDirection.Out), props)
+    t:Play()
+    return t
+end
+
+local function button(parent, text, pos, size, color)
+    local b = Instance.new("TextButton")
+    b.Position, b.Size = pos, size
+    b.BackgroundColor3 = color
+    b.BorderSizePixel = 0
+    b.AutoButtonColor = true
+    b.Text = text
+    b.TextColor3 = Color3.new(1, 1, 1)
+    b.Font = Enum.Font.GothamBold
+    b.TextSize = 13
+    b.Parent = parent
+    round(b, 8)
+    return b
+end
+
+local panel = Instance.new("CanvasGroup")
+panel.AnchorPoint = Vector2.new(0.5, 0.5)
+panel.Position = UDim2.new(0, 160, 0.5, 0)
+panel.Size = UDim2.fromOffset(150, 108)
+panel.BackgroundColor3 = Color3.fromRGB(22, 22, 28)
+panel.BorderSizePixel = 0
+panel.Active = true
+panel.Parent = gui
+round(panel, 14)
+
+local scale = Instance.new("UIScale")
+scale.Parent = panel
+
+local title = Instance.new("TextLabel")
+title.BackgroundTransparency = 1
+title.Position = UDim2.fromOffset(12, 4)
+title.Size = UDim2.new(1, -48, 0, 28)
+title.Text = "Lidar"
+title.TextColor3 = Color3.new(1, 1, 1)
+title.Font = Enum.Font.GothamBold
+title.TextSize = 14
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.Active = true
+title.Parent = panel
+
+local hideBtn = button(panel, "—", UDim2.new(1, -32, 0, 6), UDim2.fromOffset(26, 24), Color3.fromRGB(45, 45, 55))
+local toggleBtn = button(panel, "ВЫКЛ", UDim2.fromOffset(8, 36), UDim2.new(1, -16, 0, 30), Color3.fromRGB(150, 50, 55))
+local clearBtn = button(panel, "Очистить", UDim2.fromOffset(8, 71), UDim2.new(1, -16, 0, 30), Color3.fromRGB(45, 45, 55))
+
+local mini = button(gui, "L", panel.Position, UDim2.fromOffset(42, 42), Color3.fromRGB(22, 22, 28))
+mini.AnchorPoint = Vector2.new(0.5, 0.5)
+mini:FindFirstChildOfClass("UICorner").CornerRadius = UDim.new(1, 0)
+mini.Visible = false
+local miniScale = Instance.new("UIScale")
+miniScale.Scale = 0
+miniScale.Parent = mini
+
+local enabled, busy = false, false
+
+toggleBtn.Activated:Connect(function()
+    enabled = not enabled
+    toggleBtn.Text = enabled and "ВКЛ" or "ВЫКЛ"
+    tween(toggleBtn, { BackgroundColor3 = enabled and Color3.fromRGB(45, 140, 80) or Color3.fromRGB(150, 50, 55) })
+    if enabled then start() else stop() end
+end)
+
+clearBtn.Activated:Connect(clear)
+
+-- перетаскивание (палец или мышь)
+local connections = {}
+local function draggable(handle, target)
+    local dragInput, startPos, startTarget
+    local moved = false
+    handle.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+            dragInput, startPos, startTarget, moved = input, input.Position, target.Position, false
+        end
+    end)
+    table.insert(connections, UserInputService.InputChanged:Connect(function(input)
+        if not dragInput then return end
+        if input == dragInput or (dragInput.UserInputType == Enum.UserInputType.MouseButton1 and input.UserInputType == Enum.UserInputType.MouseMovement) then
+            local d = input.Position - startPos
+            if d.Magnitude > 8 then moved = true end
+            if moved then
+                target.Position = UDim2.new(startTarget.X.Scale, startTarget.X.Offset + d.X, startTarget.Y.Scale, startTarget.Y.Offset + d.Y)
+            end
+        end
+    end))
+    table.insert(connections, UserInputService.InputEnded:Connect(function(input)
+        if input == dragInput then dragInput = nil end
+    end))
+    return function() return moved end
+end
+
+draggable(title, panel)
+local miniMoved = draggable(mini, mini)
+
+hideBtn.Activated:Connect(function()
+    if busy then return end
+    busy = true
+    tween(scale, { Scale = 0.3 }, 0.3)
+    tween(panel, { GroupTransparency = 1 }, 0.3).Completed:Wait()
+    panel.Visible = false
+    mini.Position = panel.Position
+    mini.Visible = true
+    tween(miniScale, { Scale = 1 }, 0.3, Enum.EasingStyle.Back)
+    busy = false
+end)
+
+mini.Activated:Connect(function()
+    if busy or miniMoved() then return end
+    busy = true
+    tween(miniScale, { Scale = 0 }, 0.2).Completed:Wait()
+    mini.Visible = false
+    panel.Position = mini.Position
+    panel.Visible = true
+    tween(panel, { GroupTransparency = 0 }, 0.3)
+    tween(scale, { Scale = 1 }, 0.35, Enum.EasingStyle.Back)
+    busy = false
+end)
+
+local respawn = player.CharacterAdded:Connect(clear)
+
+env.LidarDrawStop = function()
+    stop()
+    respawn:Disconnect()
+    for _, c in ipairs(connections) do c:Disconnect() end
+    gui:Destroy()
+    for _, line in ipairs(pool) do line:Remove() end
+    table.clear(pool)
+end
