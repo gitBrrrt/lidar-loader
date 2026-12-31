@@ -12,8 +12,8 @@ local CONFIG = {
     BUDGET = 300,                -- лучей за кадр (лагает - поставь 200)
     MAX_EDGE_DIST = 10,
     DIAGONALS = true,
-    STALE_TIME = 20,             -- сколько секунд держать линии
-    MAX_POINTS = 5000,           -- защита от лагов
+    STALE_TIME = 30,             -- сколько секунд держать линии
+    MAX_POINTS = 9000,           -- защита от лагов
     CLEANUP_INTERVAL = 0.5,
     LINE_COLOR = Color3.new(1, 1, 1),
     LINE_THICKNESS = 1,
@@ -22,7 +22,7 @@ local CONFIG = {
     SHIFT = Vector2.new(0, 0),
     SCALE = Vector2.new(1, 1),
     RELINK = 0.5,
-    CHECKS = 450,
+    CHECKS = 800,
     EDGES = true,
     EDGE_STEPS = 3,
     EDGE_RAYS = 200,
@@ -37,6 +37,7 @@ local points, adj, grid, cells, hitGrid = {}, {}, {}, {}, {}
 local scanIndex, lastClean, pointCount = 0, 0, 0
 local checks, spare = 0, 0
 local scanConn
+local guiBlocks = function() return false end
 
 local params = RaycastParams.new()
 params.FilterType = Enum.RaycastFilterType.Exclude
@@ -170,10 +171,18 @@ end
 
 local function cleanup()
     local now = os.clock()
-    local limit = pointCount > CONFIG.MAX_POINTS and 2 or CONFIG.STALE_TIME
     for key, data in pairs(points) do
-        if now - data.t > limit then removePoint(key) end
+        if now - data.t > CONFIG.STALE_TIME then removePoint(key) end
     end
+    local extra = pointCount - CONFIG.MAX_POINTS
+    if extra <= 0 then return end
+    -- убираем только лишние, самые старые точки
+    local list = {}
+    for key, data in pairs(points) do
+        table.insert(list, { key = key, t = data.t })
+    end
+    table.sort(list, function(x, y) return x.t < y.t end)
+    for i = 1, extra do removePoint(list[i].key) end
 end
 
 local DIRECTIONS = {
@@ -430,9 +439,11 @@ local function render()
                 line.Thickness = CONFIG.LINE_THICKNESS
                 pool[used] = line
             end
-            line.From = Vector2.new(a.X * CONFIG.SCALE.X, a.Y * CONFIG.SCALE.Y) + offset
-            line.To = Vector2.new(b.X * CONFIG.SCALE.X, b.Y * CONFIG.SCALE.Y) + offset
-            line.Visible = true
+            local p1 = Vector2.new(a.X * CONFIG.SCALE.X, a.Y * CONFIG.SCALE.Y) + offset
+            local p2 = Vector2.new(b.X * CONFIG.SCALE.X, b.Y * CONFIG.SCALE.Y) + offset
+            line.From = p1
+            line.To = p2
+            line.Visible = not guiBlocks(p1, p2)
         end
     end
     for key in pairs(points) do
@@ -475,7 +486,13 @@ local gui = Instance.new("ScreenGui")
 gui.Name = "LidarGui"
 gui.ResetOnSpawn = false
 gui.DisplayOrder = 50
+pcall(function() gui.ScreenInsets = Enum.ScreenInsets.None end)
 gui.Parent = gethui and gethui() or player:WaitForChild("PlayerGui")
+
+local root = Instance.new("Frame")
+root.Size = UDim2.fromScale(1, 1)
+root.BackgroundTransparency = 1
+root.Parent = gui
 
 local function round(obj, r)
     local c = Instance.new("UICorner")
@@ -506,8 +523,8 @@ end
 
 local panel = Instance.new("CanvasGroup")
 panel.AnchorPoint = Vector2.new(0.5, 0.5)
-panel.Position = UDim2.new(0, 160, 0.5, 0)
-panel.Size = UDim2.fromOffset(150, 108)
+panel.Position = UDim2.new(0, 240, 0.5, 0)
+panel.Size = UDim2.fromOffset(240, 128)
 panel.BackgroundColor3 = Color3.fromRGB(22, 22, 28)
 panel.BorderSizePixel = 0
 panel.Active = true
@@ -519,19 +536,19 @@ scale.Parent = panel
 
 local title = Instance.new("TextLabel")
 title.BackgroundTransparency = 1
-title.Position = UDim2.fromOffset(12, 4)
-title.Size = UDim2.new(1, -48, 0, 28)
+title.Position = UDim2.fromOffset(14, 8)
+title.Size = UDim2.new(1, -62, 0, 32)
 title.Text = "Lidar"
 title.TextColor3 = Color3.new(1, 1, 1)
 title.Font = Enum.Font.GothamBold
-title.TextSize = 14
+title.TextSize = 17
 title.TextXAlignment = Enum.TextXAlignment.Left
 title.Active = true
 title.Parent = panel
 
-local hideBtn = button(panel, "—", UDim2.new(1, -32, 0, 6), UDim2.fromOffset(26, 24), Color3.fromRGB(45, 45, 55))
-local toggleBtn = button(panel, "ВЫКЛ", UDim2.fromOffset(8, 36), UDim2.new(1, -16, 0, 30), Color3.fromRGB(150, 50, 55))
-local clearBtn = button(panel, "Очистить", UDim2.fromOffset(8, 71), UDim2.new(1, -16, 0, 30), Color3.fromRGB(45, 45, 55))
+local hideBtn = button(panel, "—", UDim2.new(1, -44, 0, 8), UDim2.fromOffset(34, 32), Color3.fromRGB(45, 45, 55))
+local giveBtn = button(panel, "Lidar Loader Vers 1", UDim2.fromOffset(12, 54), UDim2.new(1, -24, 0, 60), Color3.fromRGB(45, 120, 200))
+giveBtn.TextSize = 16
 
 local mini = button(gui, "L", panel.Position, UDim2.fromOffset(42, 42), Color3.fromRGB(22, 22, 28))
 mini.AnchorPoint = Vector2.new(0.5, 0.5)
@@ -541,16 +558,36 @@ local miniScale = Instance.new("UIScale")
 miniScale.Scale = 0
 miniScale.Parent = mini
 
-local enabled, busy = false, false
+local busy = false
 
-toggleBtn.Activated:Connect(function()
-    enabled = not enabled
-    toggleBtn.Text = enabled and "ВКЛ" or "ВЫКЛ"
-    tween(toggleBtn, { BackgroundColor3 = enabled and Color3.fromRGB(45, 140, 80) or Color3.fromRGB(150, 50, 55) })
-    if enabled then start() else stop() end
-end)
+guiBlocks = function(p1, p2)
+    local target = panel.Visible and panel or mini
+    local pos = target.AbsolutePosition - root.AbsolutePosition
+    local size = target.AbsoluteSize
+    return math.max(p1.X, p2.X) >= pos.X and math.min(p1.X, p2.X) <= pos.X + size.X
+        and math.max(p1.Y, p2.Y) >= pos.Y and math.min(p1.Y, p2.Y) <= pos.Y + size.Y
+end
 
-clearBtn.Activated:Connect(clear)
+---------------- ПРЕДМЕТ ----------------
+local tool
+local given = false
+
+local function giveTool()
+    local backpack = player:WaitForChild("Backpack")
+    if tool and tool.Parent and (tool.Parent == backpack or tool.Parent == player.Character) then
+        return -- уже есть
+    end
+    if tool then tool:Destroy() end
+    tool = Instance.new("Tool")
+    tool.Name = "Lidar Draw"
+    tool.RequiresHandle = false
+    tool.Equipped:Connect(start)
+    tool.Unequipped:Connect(stop)
+    tool.Parent = backpack
+    given = true
+end
+
+giveBtn.Activated:Connect(giveTool)
 
 -- перетаскивание (палец или мышь)
 local connections = {}
@@ -605,12 +642,19 @@ mini.Activated:Connect(function()
     busy = false
 end)
 
-local respawn = player.CharacterAdded:Connect(clear)
+local respawn = player.CharacterAdded:Connect(function()
+    stop()
+    if given then
+        task.wait(0.5)
+        giveTool()
+    end
+end)
 
 env.LidarDrawStop = function()
     stop()
     respawn:Disconnect()
     for _, c in ipairs(connections) do c:Disconnect() end
+    if tool then tool:Destroy() end
     gui:Destroy()
     for _, line in ipairs(pool) do line:Remove() end
     table.clear(pool)
