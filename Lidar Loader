@@ -7,11 +7,11 @@ local player = Players.LocalPlayer
 local camera = workspace.CurrentCamera
 
 local CONFIG = {
-    CELL_SIZE = 1.3,             -- меньше = больше мелких деталей
+    CELL_SIZE = 1.6,             -- меньше = больше мелких деталей
     STEP = math.rad(1.4),        -- меньше = плотнее лучи
     BUDGET = 300,                -- лучей за кадр (лагает - поставь 200)
     MAX_EDGE_DIST = 10,
-    DIAGONALS = true,
+    DIAGONALS = false,
     STALE_TIME = 30,             -- сколько секунд держать линии
     MAX_POINTS = 9000,           -- защита от лагов
     CLEANUP_INTERVAL = 0.5,
@@ -23,7 +23,7 @@ local CONFIG = {
     SCALE = Vector2.new(1, 1),
     RELINK = 0.5,
     CHECKS = 800,
-    EDGES = true,
+    EDGES = false,
     EDGE_STEPS = 3,
     EDGE_RAYS = 200,
     EDGE_CELL = 0.3,
@@ -140,6 +140,20 @@ end
 
 local pool = {}
 
+-- отрезок идёт только по одной оси (вверх-вниз или вправо-влево)
+local function straight(from, to)
+    local d = to - from
+    local x, y, z = math.abs(d.X), math.abs(d.Y), math.abs(d.Z)
+    local big = math.max(x, y, z)
+    local middle = x + y + z - big - math.min(x, y, z)
+    return middle <= math.max(0.2, big * 0.25)
+end
+
+-- косые поверхности не фильтруем, иначе они пропадут
+local function tilted(n)
+    return math.max(math.abs(n.X), math.abs(n.Y), math.abs(n.Z)) < 0.95
+end
+
 local function link(a, b)
     if not (a and b and a ~= b and points[a] and points[b]) then return end
     if adj[a][b] ~= nil then return end
@@ -149,6 +163,13 @@ local function link(a, b)
     if (from - to).Magnitude > math.max(CONFIG.MAX_EDGE_DIST, far) then return end
     if checks <= 0 then return end
     local ok, corner = fits(a, b)
+    if ok and not (tilted(points[a].normal) or tilted(points[b].normal)) then
+        if corner then
+            ok = straight(from, corner) and straight(corner, to)
+        else
+            ok = straight(from, to)
+        end
+    end
     local object = false
     if ok then object = corner and { corner = corner } or true end
     adj[a][b] = object
@@ -221,7 +242,7 @@ end
 local function linkAxes(key)
     local p = points[key]
     for _, d in ipairs(DIRECTIONS) do
-        for step = 1, 2 do
+        for step = 1, 4 do
             local list = cellAt(p.x + d[1] * step, p.y + d[2] * step, p.z + d[3] * step)
             if list then
                 for _, other in pairs(list) do
@@ -524,7 +545,7 @@ end
 local panel = Instance.new("CanvasGroup")
 panel.AnchorPoint = Vector2.new(0.5, 0.5)
 panel.Position = UDim2.fromScale(0.5, 0.5)
-panel.Size = UDim2.fromOffset(340, 200)
+panel.Size = UDim2.fromOffset(190, 86)
 panel.BackgroundColor3 = Color3.fromRGB(22, 22, 28)
 panel.BorderSizePixel = 0
 panel.BackgroundTransparency = 0.5
@@ -537,24 +558,24 @@ scale.Parent = panel
 
 local title = Instance.new("TextLabel")
 title.BackgroundTransparency = 1
-title.Position = UDim2.fromOffset(14, 8)
-title.Size = UDim2.new(1, -62, 0, 32)
+title.Position = UDim2.fromOffset(12, 6)
+title.Size = UDim2.new(1, -50, 0, 28)
 title.Text = "Lidar"
 title.TextColor3 = Color3.new(1, 1, 1)
 title.Font = Enum.Font.GothamBold
-title.TextSize = 17
+title.TextSize = 14
 title.TextXAlignment = Enum.TextXAlignment.Left
 title.Active = true
 title.Parent = panel
 
-local hideBtn = button(panel, "—", UDim2.new(1, -44, 0, 8), UDim2.fromOffset(34, 32), Color3.fromRGB(45, 45, 55))
-local giveBtn = button(panel, "Lidar Loader Vers 1", UDim2.fromOffset(12, 50), UDim2.new(1, -24, 1, -62), Color3.fromRGB(45, 120, 200))
-giveBtn.TextSize = 22
+local hideBtn = button(panel, "—", UDim2.new(1, -36, 0, 8), UDim2.fromOffset(28, 26), Color3.fromRGB(45, 45, 55))
+local giveBtn = button(panel, "Lidar Loader Vers 1", UDim2.fromOffset(10, 42), UDim2.new(1, -20, 0, 34), Color3.fromRGB(45, 120, 200))
+giveBtn.TextSize = 13
 giveBtn.BackgroundTransparency = 0.35
 
 local stroke = Instance.new("UIStroke")
 stroke.Color = Color3.new(0, 0, 0)
-stroke.Thickness = 3
+stroke.Thickness = 2
 stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
 stroke.Parent = giveBtn
 
